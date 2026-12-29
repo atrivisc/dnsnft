@@ -101,8 +101,8 @@ DNSNFT_OPTS="-q 0 -F inet -t filter -4 allow4 -6 allow6"
 
 Then `systemctl enable --now dnsnft`, and `systemctl reload dnsnft` after
 editing the domain list. The unit runs as a dynamic user with CAP_NET_ADMIN and
-netlink as its only address family, so the daemon cannot open sockets of its
-own.
+netlink as its only address family, so the daemon cannot open network sockets
+unless sharing is set up (see below).
 
 ## Options
 
@@ -119,6 +119,11 @@ own.
 | `-S N`              | 100      | ignore replies carrying more than this many answers   |
 | `-X CIDR[,CIDR]`    | bogons   | addresses to refuse, repeatable                       |
 | `-A CIDR[,CIDR]`    | none     | exceptions to `-X`, repeatable                        |
+| `-G GROUP`          | none     | share addresses through this IPv4 multicast group     |
+| `-I IFACE`          | none     | interface for the group, required with `-G`           |
+| `-P ADDR[,ADDR]`    | none     | share addresses with these IPv4 peers, repeatable     |
+| `-p PORT`           | 3790     | UDP port for sharing                                  |
+| `-K FILE`           | none     | key for sharing, required with `-G` and `-P`          |
 | `-n`                | off      | log what would be added, change nothing               |
 | `-v`                | off      | log every packet, including the ones ignored and why  |
 
@@ -172,6 +177,58 @@ that legitimately resolves into private space:
 ```
 DNSNFT_OPTS="... -A 10.20.0.0/16"
 ```
+
+## Sharing addresses between routers
+
+A daemon only sees the replies that pass through its own router. When a lookup
+and the connection that follows it take different routers, or when a standby
+router takes over, the set on the second router lacks the address. Instances can
+tell each other what they learn. This is off unless `-G` or `-P` is given.
+
+Create a key once and put the same one on every router:
+
+```
+openssl rand -hex 32 > /etc/dnsnft/share.key
+chmod 600 /etc/dnsnft/share.key
+```
+
+The systemd unit blocks IP traffic, so copy
+`/usr/share/doc/dnsnft/examples/sharing.conf` to
+`/etc/systemd/system/dnsnft.service.d/`, set the addresses in it and run
+`systemctl daemon-reload`. Then add the options and restart the daemon:
+
+```
+DNSNFT_OPTS="... -G 239.1.2.3 -I eth1 -K share.key"
+```
+
+`-K` without a slash names a systemd credential, which is how the drop-in passes
+the key. Started by hand, give the path of the file.
+
+Multicast is sent with a TTL of 1, so all routers have to be on one network. If
+multicast does not get through, list the routers with `-P` instead. The list can
+be the same everywhere, as a daemon ignores its own messages. `-G` and `-P` can
+be used together. The firewall has to allow the UDP port in and out.
+
+How it behaves:
+
+- An address is sent to the peers before the DNS reply is released. The daemon
+  does not wait for them, so a very fast client can still be first; its
+  connection then succeeds when it retries.
+- A peer looks the name up in its own domain list, fills its own sets and applies
+  its own `-X`, `-A`, `-M` and `-g`. Names it does not list are ignored. `-C` and
+  `-S` are only applied by the router that saw the reply.
+- What was received is not announced again.
+- A starting daemon asks for everything the others know. Each daemon also repeats
+  what it saw itself once a minute, which makes up for lost messages.
+- Messages are signed with HMAC-SHA256 but not encrypted: the names can be read
+  on that network. Messages more than 30 seconds old are refused, so the clocks
+  have to be in sync.
+- Anyone with the key can open the firewall for any address under a listed name.
+  Use a separate key for every group of routers.
+
+At startup it logs `sharing addresses on UDP port 3790 with ...`. With `-v`,
+received addresses are logged as `... shared by 192.0.2.1`. Messages with a wrong
+key or time are logged without `-v`, at most once a minute.
 
 ## Checking it works
 

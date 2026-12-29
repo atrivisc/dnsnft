@@ -37,6 +37,7 @@ type config struct {
 
 type setConn interface {
 	GetSetByName(t *nftables.Table, name string) (*nftables.Set, error)
+	GetSetElements(s *nftables.Set) ([]nftables.SetElement, error)
 	SetAddElements(s *nftables.Set, vals []nftables.SetElement) error
 	SetDeleteElements(s *nftables.Set, vals []nftables.SetElement) error
 	Flush() error
@@ -51,6 +52,7 @@ type daemon struct {
 	nft       setConn
 	domains   domainList
 	assembler *reassembly.Assembler
+	share     *sharing // nil unless peers are configured
 
 	dial   func() (setConn, error)
 	now    func() time.Time
@@ -192,7 +194,10 @@ func (d *daemon) handleDNS(msg []byte) {
 		d.vlog("%s: no usable address records among %d answers", qname, len(dns.Answers))
 		return
 	}
-	d.update(qname, []*nftables.Set{dom.set4, dom.set6}, [][]nftables.SetElement{add4, add6})
+	sets, elems := []*nftables.Set{dom.set4, dom.set6}, [][]nftables.SetElement{add4, add6}
+	if d.update(qname, sets, elems) && d.share != nil {
+		d.announce(qname, sets, elems)
+	}
 }
 
 func (d *daemon) blocked(ip []byte) (netip.Prefix, bool) {
@@ -280,6 +285,9 @@ func (d *daemon) reload() {
 		return
 	}
 	d.domains = domains
+	if d.share != nil {
+		d.seed()
+	}
 	d.logf("loaded %d domains", domains.len())
 }
 
@@ -294,7 +302,25 @@ func (d *daemon) reconnect() {
 	d.nft = c
 }
 
-func (d *daemon) update(qname string, sets []*nftables.Set, elems [][]nftables.SetElement) {
+// queueElems queues the addition of elements to a set. With replace they are
+// deleted first in the same batch, which is what gives them a new timeout.
+func (d *daemon) queueElems(set *nftables.Set, elems []nftables.SetElement, replace bool) error {
+	if replace {
+		keys := make([]nftables.SetElement, len(elems))
+		for j, e := range elems {
+			keys[j].Key = e.Key
+		}
+
+		if err := d.nft.SetDeleteElements(set, keys); err != nil {
+			return err
+		}
+	}
+
+	return d.nft.SetAddElements(set, elems)
+}
+
+// update reports whether the sets were changed.
+func (d *daemon) update(qname string, sets []*nftables.Set, elems [][]nftables.SetElement) bool {
 	if d.cfg.verbose || d.cfg.dryRun {
 		for i, set := range sets {
 			for _, e := range elems[i] {
@@ -304,7 +330,7 @@ func (d *daemon) update(qname string, sets []*nftables.Set, elems [][]nftables.S
 	}
 
 	if d.cfg.dryRun {
-		return
+		return false
 	}
 
 	queue := func(replace bool) error {
@@ -313,21 +339,9 @@ func (d *daemon) update(qname string, sets []*nftables.Set, elems [][]nftables.S
 				continue
 			}
 
-			if replace {
-				keys := make([]nftables.SetElement, len(elems[i]))
-				for j, e := range elems[i] {
-					keys[j].Key = e.Key
-				}
-
-				if err := d.nft.SetDeleteElements(set, keys); err != nil {
-					return err
-				}
-			}
-
-			if err := d.nft.SetAddElements(set, elems[i]); err != nil {
+			if err := d.queueElems(set, elems[i], replace); err != nil {
 				return err
 			}
-
 		}
 		return d.nft.Flush()
 	}
@@ -341,6 +355,7 @@ func (d *daemon) update(qname string, sets []*nftables.Set, elems [][]nftables.S
 		d.logf("updating sets for %s: %v", qname, err)
 		d.reconnect()
 	}
+	return err == nil
 }
 
 func (d *daemon) addElem(list []nftables.SetElement, ip []byte, ttl uint32) []nftables.SetElement {

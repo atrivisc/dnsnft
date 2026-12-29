@@ -31,6 +31,11 @@ var (
 	verbose      = flag.Bool("v", false, "log every address added")
 	sameZone     = flag.Bool("C", false, "only follow CNAMEs that stay under the matched domain")
 	setSizeLimit = flag.Int("S", 100, "limits the amount of ips parsed in a response with multiple ips. Responses over this limit will be ignored")
+	shareGroup   = flag.String("G", "", "share addresses with other instances through this IPv4 multicast group")
+	shareIface   = flag.String("I", "", "interface for the multicast group")
+	sharePort    = flag.Uint("p", 3790, "UDP port for sharing, the same on every instance")
+	shareKey     = flag.String("K", "", "file with the key that signs shared addresses, the same on every instance")
+	sharePeers   addrList
 	block        prefixList
 	permit       prefixList
 )
@@ -110,6 +115,7 @@ func main() {
 
 	flag.Var(&block, "X", "refuse these CIDRs in answers (repeatable; default: bogons and private space)")
 	flag.Var(&permit, "A", "allow these CIDRs even if -B covers them (repeatable)")
+	flag.Var(&sharePeers, "P", "share addresses with the instances at these IPv4 addresses (repeatable)")
 	flag.Parse()
 
 	fam, ok := families[*family]
@@ -126,6 +132,11 @@ func main() {
 
 	if !permit.set {
 		permit.ps = mustPrefixes("")
+	}
+
+	shareCfg, shareErr := newShareConfig(*shareGroup, *shareIface, sharePeers, *sharePort, *shareKey)
+	if shareErr != nil {
+		log.Fatal(shareErr)
 	}
 
 	cfg := config{
@@ -196,6 +207,11 @@ func main() {
 	}
 	log.Printf("listening on queue %d (netlink port %d, network namespace %s)", *queueNum, nf.Con.PID(), netns)
 
+	shareCheck := func() {}
+	if shareCfg.enabled() {
+		shareCheck = d.startSharing(shareCfg)
+	}
+
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	tick := time.NewTicker(10 * time.Second)
@@ -209,6 +225,7 @@ func main() {
 			d.reload()
 		case <-tick.C:
 			d.flush()
+			shareCheck()
 		}
 	}
 }

@@ -20,6 +20,7 @@ type call struct {
 
 type fakeConn struct {
 	sets  map[string]*nftables.Set
+	elems map[string][]nftables.SetElement
 	calls []call
 
 	getErr, addErr, delErr, flushErr error
@@ -50,6 +51,10 @@ func (f *fakeConn) GetSetByName(_ *nftables.Table, name string) (*nftables.Set, 
 		return nil, errNoSet
 	}
 	return s, nil
+}
+
+func (f *fakeConn) GetSetElements(s *nftables.Set) ([]nftables.SetElement, error) {
+	return f.elems[s.Name], nil
 }
 
 func (f *fakeConn) SetAddElements(s *nftables.Set, vals []nftables.SetElement) error {
