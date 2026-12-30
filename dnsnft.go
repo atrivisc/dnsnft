@@ -35,6 +35,7 @@ var (
 	shareIface   = flag.String("I", "", "interface for the multicast group")
 	sharePort    = flag.Uint("p", 3790, "UDP port for sharing, the same on every instance")
 	shareKey     = flag.String("K", "", "file with the key that signs shared addresses, the same on every instance")
+	stateFile    = flag.String("s", "", "file that keeps the learned addresses across restarts and reboots")
 	sharePeers   addrList
 	block        prefixList
 	permit       prefixList
@@ -165,6 +166,14 @@ func main() {
 	}
 	log.Printf("loaded %d domains", d.domains.len())
 
+	if !cfg.dryRun && (shareCfg.enabled() || *stateFile != "") {
+		d.seed()
+	}
+	stateTick, stateSave := func() {}, func() {}
+	if *stateFile != "" {
+		stateTick, stateSave = d.startState(*stateFile)
+	}
+
 	nfqLog := newNfqLogger()
 	var queueErr error
 	nf, queueErr := nfqueue.Open(&nfqueue.Config{
@@ -218,14 +227,17 @@ func main() {
 	for {
 		select {
 		case <-ctx.Done():
+			stateSave()
 			return
 		case err := <-d.fatal:
+			stateSave()
 			log.Fatalf("nfqueue: %v", err)
 		case <-hup:
 			d.reload()
 		case <-tick.C:
 			d.flush()
 			shareCheck()
+			stateTick()
 		}
 	}
 }

@@ -29,6 +29,9 @@ const (
 	shareInterval = time.Minute
 	shareFullGap  = 2 * time.Second
 	shareAsks     = 3
+	// Every instance sends something each shareInterval, so this long without
+	// a message means that they are gone or that we no longer hear them.
+	shareSilence = 3 * shareInterval
 
 	msgAdd = "add"
 	msgAsk = "ask"
@@ -163,13 +166,14 @@ func unseal(key, pkt []byte) ([]byte, error) {
 
 type elemKey struct{ set, ip string }
 
-// known is an address in a set: what is in the kernel, and what the peers were
-// told about it.
+// known is an address in a set: what is in the kernel, what the peers were told
+// about it, and what the state file says.
 type known struct {
 	name    string
 	addr    netip.Addr
 	expires time.Time
 	shared  time.Time
+	saved   time.Time
 	local   bool // seen in a DNS reply here, not only received from a peer
 }
 
@@ -181,37 +185,40 @@ type sharing struct {
 	// after runs f later, on another goroutine
 	after func(wait time.Duration, f func())
 
-	known    map[elemKey]*known
 	lastFull time.Time
 	lastSync time.Time
+	lastRecv time.Time // or when the socket was opened
 	askedFor bool
 	asks     int
-	warned   map[string]time.Time
+	heard    map[string]bool // instances a valid message came from
+}
+
+// packet is a message ready to be sent, with what the log says about it.
+type packet struct {
+	kind  string
+	addrs int
+	data  []byte
+}
+
+func countAddrs(entries []shareEntry) int {
+	n := 0
+	for _, e := range entries {
+		n += len(e.Addrs)
+	}
+	return n
 }
 
 func newSharing(cfg shareConfig) *sharing {
 	id := make([]byte, 8)
 	_, _ = rand.Read(id)
 	return &sharing{
-		cfg:    cfg,
-		id:     hex.EncodeToString(id),
-		send:   func([]byte) error { return nil },
-		after:  func(wait time.Duration, f func()) { time.AfterFunc(wait, f) },
-		known:  map[elemKey]*known{},
-		asks:   shareAsks,
-		warned: map[string]time.Time{},
+		cfg:   cfg,
+		id:    hex.EncodeToString(id),
+		send:  func([]byte) error { return nil },
+		after: func(wait time.Duration, f func()) { time.AfterFunc(wait, f) },
+		asks:  shareAsks,
+		heard: map[string]bool{},
 	}
-}
-
-// warn logs at most one message of a kind per minute: anyone who can reach the
-// port can cause these.
-func (d *daemon) warn(kind, format string, args ...any) {
-	now := d.now()
-	if t, ok := d.share.warned[kind]; ok && now.Sub(t) < time.Minute {
-		return
-	}
-	d.share.warned[kind] = now
-	d.logf("sharing: "+format, args...)
 }
 
 // longer tells whether moving an expiry from old to next is worth a message or
@@ -220,15 +227,15 @@ func longer(old, next, now time.Time) bool {
 	return next.After(old) && (!old.After(now) || next.Sub(old) > next.Sub(now)/10)
 }
 
-func (d *daemon) encode(kind string, entries []shareEntry) [][]byte {
-	var out [][]byte
+func (d *daemon) encode(kind string, entries []shareEntry) []packet {
+	var out []packet
 	pack := func(e []shareEntry) {
 		body, err := json.Marshal(shareMsg{ID: d.share.id, Time: d.now().UnixNano(), Kind: kind, Entries: e})
 		if err != nil {
 			d.logf("sharing: %v", err)
 			return
 		}
-		out = append(out, seal(d.share.cfg.key, body))
+		out = append(out, packet{kind, countAddrs(e), seal(d.share.cfg.key, body)})
 	}
 	if len(entries) == 0 {
 		pack(nil)
@@ -258,13 +265,31 @@ func (d *daemon) encode(kind string, entries []shareEntry) [][]byte {
 	return out
 }
 
-func (d *daemon) transmit(pkts [][]byte) {
+func (d *daemon) transmit(pkts []packet) {
 	for _, p := range pkts {
-		if err := d.share.send(p); err != nil {
-			d.warn("send", "sending: %v", err)
+		if err := d.share.send(p.data); err != nil {
+			d.warn("send", "sharing: sending: %v", err)
 			return
 		}
+		d.vlog("sharing: sent %q with %d addresses (%d bytes) to %s", p.kind, p.addrs, len(p.data), d.share.cfg.describe())
 	}
+}
+
+// remember records an address that was added to a set for a DNS reply.
+func (d *daemon) remember(qname string, set *nftables.Set, e nftables.SetElement, now time.Time) *known {
+	addr, ok := netip.AddrFromSlice(e.Key)
+	if !ok {
+		return nil
+	}
+	k := elemKey{set.Name, string(e.Key)}
+	v := d.known[k]
+	if v == nil {
+		v = &known{}
+		d.known[k] = v
+	}
+	v.name, v.addr, v.local = qname, addr, true
+	v.expires = now.Add(e.Timeout)
+	return v
 }
 
 // announce records addresses from a DNS reply and tells the peers about the
@@ -274,27 +299,16 @@ func (d *daemon) announce(qname string, sets []*nftables.Set, elems [][]nftables
 	var entries []shareEntry
 	for i, set := range sets {
 		for _, e := range elems[i] {
-			addr, ok := netip.AddrFromSlice(e.Key)
-			if !ok {
+			v := d.remember(qname, set, e, now)
+			if v == nil || d.share == nil || !longer(v.shared, v.expires, now) {
 				continue
 			}
-			k := elemKey{set.Name, string(e.Key)}
-			old := d.share.known[k]
-			if old == nil {
-				old = &known{}
-				d.share.known[k] = old
-			}
-			old.name, old.addr, old.local = qname, addr, true
-			old.expires = now.Add(e.Timeout)
-			if !longer(old.shared, old.expires, now) {
-				continue
-			}
-			old.shared = old.expires
+			v.shared = v.expires
 			left := int64(e.Timeout / time.Second)
 			if n := len(entries); n > 0 && entries[n-1].Left == left {
-				entries[n-1].Addrs = append(entries[n-1].Addrs, addr)
+				entries[n-1].Addrs = append(entries[n-1].Addrs, v.addr)
 			} else {
-				entries = append(entries, shareEntry{Name: qname, Addrs: []netip.Addr{addr}, Left: left})
+				entries = append(entries, shareEntry{Name: qname, Addrs: []netip.Addr{v.addr}, Left: left})
 			}
 		}
 	}
@@ -304,14 +318,14 @@ func (d *daemon) announce(qname string, sets []*nftables.Set, elems [][]nftables
 }
 
 // snapshot packs the known addresses, all of them or only those seen here.
-func (d *daemon) snapshot(all bool) [][]byte {
+func (d *daemon) snapshot(all bool) []packet {
 	now := d.now()
 	type group struct {
 		name string
 		left int64
 	}
 	byName := map[group][]netip.Addr{}
-	for _, k := range d.share.known {
+	for _, k := range d.known {
 		left := int64(k.expires.Sub(now) / time.Second)
 		if left < 1 || k.name == "" || !all && !k.local {
 			continue
@@ -338,21 +352,28 @@ func (d *daemon) receive(pkt []byte, from string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if err != nil {
-		d.warn("auth", "ignoring a message from %s: %v", from, err)
+		d.warn("auth", "sharing: ignoring a message from %s: %v", from, err)
 		return
 	}
 	var m shareMsg
 	if err := json.Unmarshal(body, &m); err != nil {
-		d.warn("decode", "ignoring a message from %s: %v", from, err)
+		d.warn("decode", "sharing: ignoring a message from %s: %v", from, err)
 		return
 	}
 	if m.ID == d.share.id {
 		return
 	}
 	if skew := d.now().Sub(time.Unix(0, m.Time)); skew > shareMaxSkew || skew < -shareMaxSkew {
-		d.warn("time", "ignoring a message from %s: its clock differs by %s, or it is a replay", from, skew.Round(time.Second))
+		d.warn("time", "sharing: ignoring a message from %s: its clock differs by %s, or it is a replay", from, skew.Round(time.Second))
 		return
 	}
+
+	d.share.lastRecv = d.now()
+	if !d.share.heard[m.ID] {
+		d.share.heard[m.ID] = true
+		d.logf("sharing: first message from %s (instance %s)", from, m.ID)
+	}
+	d.vlog("sharing: received %q with %d addresses (%d bytes) from %s", m.Kind, countAddrs(m.Entries), len(pkt), from)
 
 	switch m.Kind {
 	case msgAsk:
@@ -369,7 +390,7 @@ func (d *daemon) receive(pkt []byte, from string) {
 		}
 		d.sendFull()
 	case msgAdd:
-		d.accept(m.Entries, from)
+		d.accept(m.Entries, "shared by "+from, false)
 	}
 }
 
@@ -379,21 +400,37 @@ func (d *daemon) sendFull() {
 	d.transmit(d.snapshot(true))
 }
 
-// accept adds addresses learned by a peer. The name has to match the domain
-// list here, and refused addresses stay refused: a peer decides neither which
-// set is filled nor what may go into it. Nothing accepted is announced again.
-func (d *daemon) accept(entries []shareEntry, from string) {
+// present reads which addresses a set really holds. Only the log needs it.
+func (d *daemon) present(set *nftables.Set) (map[string]bool, error) {
+	elems, err := d.nft.GetSetElements(set)
+	if err != nil {
+		return nil, err
+	}
+	in := make(map[string]bool, len(elems))
+	for _, e := range elems {
+		in[string(e.Key)] = true
+	}
+	return in, nil
+}
+
+// accept adds addresses learned by a peer, or by an earlier run. The name has to
+// match the domain list here, and refused addresses stay refused: the source,
+// which is only named for the log, decides neither which set is filled nor what
+// may go into it. Nothing accepted is announced right away. It reports whether
+// the sets could be written.
+func (d *daemon) accept(entries []shareEntry, source string, local bool) bool {
 	now := d.now()
 	limit := d.cfg.maxTTL + d.cfg.extra
 	add := map[*nftables.Set][]nftables.SetElement{}
 	extend := map[*nftables.Set][]nftables.SetElement{}
 	fresh := map[elemKey]known{}
+	inSet := map[*nftables.Set]map[string]bool{}
 
 	for _, e := range entries {
 		name := strings.ToLower(e.Name)
 		dom, _ := d.match(name)
 		if dom == nil {
-			d.vlog("sharing: %q from %s: no matching domain in %s", name, from, d.cfg.domFile)
+			d.vlog("%q %s: no matching domain in %s", name, source, d.cfg.domFile)
 			continue
 		}
 		if e.Left < 1 {
@@ -408,22 +445,27 @@ func (d *daemon) accept(entries []shareEntry, from string) {
 			if addr.Is6() {
 				set = dom.set6
 			}
-			if set == nil || !addr.IsValid() {
+			if !addr.IsValid() {
+				continue
+			}
+			if set == nil {
+				d.vlog("%s -> %s %s: no set for this kind of address in %s", name, addr, source, d.cfg.domFile)
 				continue
 			}
 			key := addr.AsSlice()
 			if p, bad := d.blocked(key); bad {
-				d.warn("refused", "%q: refusing %s from %s (%s)", name, addr, from, p)
+				d.warn("refused", "%q: refusing %s %s (%s)", name, addr, source, p)
 				continue
 			}
 			k := elemKey{set.Name, string(key)}
 			if _, dup := fresh[k]; dup {
 				continue
 			}
-			next := known{name: name, addr: addr, expires: now.Add(timeout)}
+			next := known{name: name, addr: addr, expires: now.Add(timeout), local: local}
 			next.shared = next.expires
 			elem := nftables.SetElement{Key: key, Timeout: timeout}
-			old := d.share.known[k]
+			old := d.known[k]
+			what := "new"
 			switch {
 			case old != nil && !longer(old.expires, next.expires, now):
 				if next.shared.After(old.shared) {
@@ -433,16 +475,31 @@ func (d *daemon) accept(entries []shareEntry, from string) {
 					old.name, old.addr = name, addr
 				}
 				next = *old
+				next.local = old.local || local
 				// Newer kernels take the timeout of an element that is
 				// added again, so it must not be shorter than it was.
 				elem.Timeout = max(old.expires.Sub(now).Truncate(time.Second), time.Second)
+				what = "already known"
+				if d.cfg.verbose {
+					if _, ok := inSet[set]; !ok {
+						in, err := d.present(set)
+						if err != nil {
+							d.vlog("reading set %s: %v", set.Name, err)
+						}
+						inSet[set] = in
+					}
+					if in := inSet[set]; in != nil && !in[string(key)] {
+						what = "was missing from the set, put back"
+					}
+				}
 			default:
 				if old != nil {
-					next.local = old.local
+					next.local = old.local || local
+					what = "extended"
 				}
 				extend[set] = append(extend[set], elem)
-				d.vlog("%s -> %s (set %s, %s) shared by %s", name, addr, set.Name, timeout, from)
 			}
+			d.vlog("%s -> %s (set %s, %s) %s: %s", name, addr, set.Name, elem.Timeout, source, what)
 			// Known elements are added too, which repairs a set that lost
 			// some behind our back.
 			add[set] = append(add[set], elem)
@@ -450,76 +507,58 @@ func (d *daemon) accept(entries []shareEntry, from string) {
 		}
 	}
 	if len(add) == 0 || d.cfg.dryRun {
-		return
+		return true
 	}
 
-	write := func(replace bool, sets map[*nftables.Set][]nftables.SetElement) error {
-		if len(sets) == 0 {
-			return nil
-		}
-		for set, elems := range sets {
-			if err := d.queueElems(set, elems, replace); err != nil {
-				return err
-			}
-		}
-		return d.nft.Flush()
-	}
-	err := write(false, add)
+	err := d.writeSets(add, false)
 	if err == nil {
-		err = write(true, extend)
+		err = d.writeSets(extend, true)
 	}
 	if err != nil {
-		d.logf("sharing: updating sets: %v", err)
+		d.logf("updating sets with addresses %s: %v", source, err)
 		d.reconnect()
-		return
+		return false
 	}
 	for k, v := range fresh {
-		d.share.known[k] = &v
+		d.known[k] = &v
 	}
+	return true
 }
 
 // seed reads how long the elements already in the sets have left, so that a
 // restarted daemon does not shorten them.
 func (d *daemon) seed() {
-	seen := map[string]bool{}
-	sets := func(dom *domain) {
-		for _, set := range []*nftables.Set{dom.set4, dom.set6} {
-			if set == nil || seen[set.Name] {
-				continue
-			}
-			seen[set.Name] = true
-			elems, err := d.nft.GetSetElements(set)
-			if err != nil {
-				d.logf("sharing: reading set %s: %v", set.Name, err)
-				continue
-			}
-			for _, e := range elems {
-				k := elemKey{set.Name, string(e.Key)}
-				if d.share.known[k] == nil && e.Expires > 0 {
-					d.share.known[k] = &known{expires: d.now().Add(e.Expires)}
-				}
+	for _, set := range d.domains.sets() {
+		elems, err := d.nft.GetSetElements(set)
+		if err != nil {
+			d.logf("reading set %s: %v", set.Name, err)
+			continue
+		}
+		for _, e := range elems {
+			k := elemKey{set.Name, string(e.Key)}
+			if d.known[k] == nil && e.Expires > 0 {
+				d.known[k] = &known{expires: d.now().Add(e.Expires)}
 			}
 		}
 	}
-	for _, dom := range d.domains.names {
-		sets(dom)
-	}
-	for _, dom := range d.domains.globs {
-		sets(dom)
+}
+
+// forget drops what expired.
+func (d *daemon) forget() {
+	now := d.now()
+	for k, v := range d.known {
+		if !v.expires.After(now) {
+			delete(d.known, k)
+		}
 	}
 }
 
-// shareTick does the periodic work: forget what expired, ask for the peers'
+// shareTick does the periodic work: ask for the peers'
 // addresses after a start, and repeat our own in case a message was lost.
 func (d *daemon) shareTick() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := d.now()
-	for k, v := range d.share.known {
-		if !v.expires.After(now) {
-			delete(d.share.known, k)
-		}
-	}
 	if d.cfg.dryRun {
 		return
 	}
@@ -529,8 +568,29 @@ func (d *daemon) shareTick() {
 	}
 	if now.Sub(d.share.lastSync) >= shareInterval {
 		d.share.lastSync = now
-		d.transmit(d.snapshot(false))
+		own := d.snapshot(false)
+		if len(own) == 0 {
+			own = d.encode(msgAdd, nil) // tells the peers that they can hear us
+		}
+		d.transmit(own)
 	}
+}
+
+// deaf tells whether the group has been silent for so long that it is worth
+// joining it again. A switch that does IGMP snooping forgets members when the
+// network has no querier, and only a new join makes it forward again.
+func (d *daemon) deaf() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.share.cfg.group.IsValid() || d.now().Sub(d.share.lastRecv) < shareSilence {
+		return false
+	}
+	if len(d.share.heard) > 0 {
+		d.logf("sharing: nothing received for %s, joining %s again", shareSilence, d.share.cfg.group)
+	} else {
+		d.vlog("sharing: no other instance heard yet, joining %s again", d.share.cfg.group)
+	}
+	return true
 }
 
 // startSharing opens the socket and returns the work to do on every tick.
@@ -539,17 +599,21 @@ func (d *daemon) startSharing(cfg shareConfig) func() {
 	d.mu.Lock()
 	d.share = newSharing(cfg)
 	d.share.send = sock.send
-	d.seed()
+	d.share.lastRecv = d.now()
 	d.mu.Unlock()
 
 	tick := func() {
+		if d.deaf() {
+			sock.reset()
+		}
 		opened, err := sock.check()
 		d.mu.Lock()
 		if err != nil {
-			d.warn("socket", "%v, trying again", err)
+			d.warn("socket", "sharing: %v, trying again", err)
 		}
 		if opened {
 			d.share.asks = shareAsks
+			d.share.lastRecv = d.now()
 			d.logf("sharing addresses on UDP port %d with %s", cfg.port, cfg.describe())
 		}
 		d.mu.Unlock()
@@ -614,6 +678,13 @@ func (s *shareSocket) check() (bool, error) {
 	s.conn, s.index = conn, index
 	go s.read(conn)
 	return true, nil
+}
+
+// reset makes the next check open the socket and join the group anew.
+func (s *shareSocket) reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.close()
 }
 
 func (s *shareSocket) close() {

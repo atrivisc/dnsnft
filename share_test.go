@@ -253,18 +253,19 @@ func TestShareRepeatsOnlyOwn(t *testing.T) {
 	one.handleDNS(reply("www.example.com", rr{"@q", typeA, classIN, 300, a("93.184.216.34")}))
 	l.deliver()
 	one.share.asks, two.share.asks = 0, 0
-	l.sent = 0
+	one.logs.Reset()
+	two.logs.Reset()
 	two.shareTick()
-	if l.sent != 0 {
-		t.Error("an address from a peer was repeated")
+	if !strings.Contains(two.logged(), `sent "add" with 0 addresses`) {
+		t.Errorf("log = %q, want a sign of life without the address from the peer", two.logged())
 	}
 	one.shareTick()
-	if l.sent != 1 {
-		t.Errorf("%d messages, want the own address repeated once", l.sent)
+	if !strings.Contains(one.logged(), `sent "add" with 1 addresses`) {
+		t.Errorf("log = %q, want the own address repeated", one.logged())
 	}
 	one.at(one.now().Add(50 * time.Hour))
-	one.shareTick()
-	if len(one.share.known) != 0 {
+	one.flush()
+	if len(one.known) != 0 {
 		t.Error("an expired address is remembered")
 	}
 }
@@ -302,10 +303,10 @@ func TestShareSplitsMessages(t *testing.T) {
 	}
 	got := 0
 	for _, p := range env.encode(msgAdd, entries) {
-		if len(p) > shareMaxBody+len(shareMagic)+32 {
-			t.Errorf("a message of %d bytes", len(p))
+		if len(p.data) > shareMaxBody+len(shareMagic)+32 {
+			t.Errorf("a message of %d bytes", len(p.data))
 		}
-		b, err := unseal(testKey, p)
+		b, err := unseal(testKey, p.data)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -369,6 +370,70 @@ func TestShareConfig(t *testing.T) {
 			t.Errorf("-P %s was accepted", bad)
 		}
 	}
+}
+
+func TestShareDeaf(t *testing.T) {
+	t.Parallel()
+	one, two := newTestDaemon(t), newTestDaemon(t)
+	l := newLink(one, two)
+	start := one.now()
+	one.share.lastRecv = start
+	one.at(start.Add(2 * shareSilence))
+	if one.deaf() {
+		t.Error("deaf without a group")
+	}
+	one.share.cfg.group = netip.MustParseAddr("239.1.2.3")
+	if !one.deaf() || !strings.Contains(one.logged(), "no other instance heard yet") {
+		t.Errorf("not deaf after a long silence, log = %q", one.logged())
+	}
+	one.at(start.Add(time.Second))
+	two.shareTick() // has nothing to share
+	l.deliver()
+	one.at(start.Add(shareSilence))
+	if one.deaf() {
+		t.Error("a sign of life from a peer does not count")
+	}
+	one.at(start.Add(shareSilence + time.Second))
+	if !one.deaf() || !strings.Contains(one.logged(), "nothing received for 3m0s") {
+		t.Errorf("not deaf after a peer went silent, log = %q", one.logged())
+	}
+}
+
+func TestShareLogs(t *testing.T) {
+	t.Parallel()
+	env := newTestDaemon(t)
+	newLink(env)
+	get := func(left int64, name string, ips ...string) string {
+		env.logs.Reset()
+		env.receive(seal(testKey, body(t, shareMsg{ID: "o", Time: env.now().UnixNano(), Kind: msgAdd,
+			Entries: []shareEntry{entry(name, left, ips...)}})), "10.5.0.9")
+		return env.logged()
+	}
+	const ip, www = "93.184.216.34", "www.example.com"
+	check := func(got string, want ...string) {
+		t.Helper()
+		for _, w := range want {
+			if !strings.Contains(got, w) {
+				t.Errorf("log = %q, want %q", got, w)
+			}
+		}
+	}
+	check(get(3600, www, ip), "first message from 10.5.0.9", `received "add" with 1 addresses`,
+		"(set v4, 1h0m0s) shared by 10.5.0.9: new")
+	check(get(3600, www, ip), "was missing from the set, put back")
+	env.conn.elems = map[string][]nftables.SetElement{"v4": {{Key: a(ip)}}}
+	got := get(3600, www, ip)
+	check(got, "shared by 10.5.0.9: already known")
+	if strings.Contains(got, "first message") {
+		t.Errorf("a known instance is logged as new: %q", got)
+	}
+	check(get(7200, www, ip), "(set v4, 2h0m0s) shared by 10.5.0.9: extended")
+	check(get(3600, "v4only.test", "2606:2800::1"), "no set for this kind of address")
+
+	env.logs.Reset()
+	env.share.lastSync = env.now()
+	env.shareTick()
+	check(env.logged(), `sent "ask" with 0 addresses`)
 }
 
 func FuzzReceive(f *testing.F) {

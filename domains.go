@@ -27,7 +27,28 @@ type domainList struct {
 }
 
 func (l domainList) len() int {
-    return len(l.names) + len(l.globs)
+	return len(l.names) + len(l.globs)
+}
+
+// sets lists every set that the list fills, once.
+func (l domainList) sets() []*nftables.Set {
+	var out []*nftables.Set
+	seen := map[string]bool{}
+	add := func(dom *domain) {
+		for _, set := range []*nftables.Set{dom.set4, dom.set6} {
+			if set != nil && !seen[set.Name] {
+				seen[set.Name] = true
+				out = append(out, set)
+			}
+		}
+	}
+	for _, dom := range l.names {
+		add(dom)
+	}
+	for _, dom := range l.globs {
+		add(dom)
+	}
+	return out
 }
 
 func parseName(name string) (glob, ok bool) {

@@ -124,6 +124,7 @@ unless sharing is set up (see below).
 | `-P ADDR[,ADDR]`    | none     | share addresses with these IPv4 peers, repeatable     |
 | `-p PORT`           | 3790     | UDP port for sharing                                  |
 | `-K FILE`           | none     | key for sharing, required with `-G` and `-P`          |
+| `-s FILE`           | none     | keep learned addresses in this file (see below)       |
 | `-n`                | off      | log what would be added, change nothing               |
 | `-v`                | off      | log every packet, including the ones ignored and why  |
 
@@ -178,6 +179,42 @@ that legitimately resolves into private space:
 DNSNFT_OPTS="... -A 10.20.0.0/16"
 ```
 
+## Keeping addresses across reboots
+
+Restarting the daemon leaves the sets alone, but a reboot or a table that is
+deleted and loaded anew empties them, and clients that still have the DNS answer
+cached are blocked until they ask again. `-s` keeps the learned addresses in a
+file:
+
+```
+DNSNFT_OPTS="... -s state"
+```
+
+A name without a slash is placed in the unit's state directory, so this is
+`/var/lib/dnsnft/state`.
+
+- The file is written when the daemon stops and, if something changed, once a
+  minute. A crash or a power cut loses at most the last minute.
+- At a start the addresses go back into the sets with the time they have left.
+  Time spent switched off counts. The domain list, `-X`, `-A`, `-M` and `-g` of
+  now apply, so what they no longer allow is not restored.
+- While the daemon runs it looks at the sets every ten seconds and puts back
+  what is missing. An element removed with `nft delete element` therefore
+  returns: refuse it with `-X` or take the name off the list instead.
+- Addresses that were already in a set when `-s` was first used are saved from
+  the next lookup on, as their names are not known before.
+
+To forget everything, stop the daemon, delete the file, flush the sets and start
+the daemon again. With sharing, the peers will still send what they know.
+
+On VyOS the file survives reboots but not an image upgrade, which only takes
+`/config` along. Copy it into the new image before booting it:
+
+```
+new=/lib/live/mount/persistence/boot/IMAGE/rw/var/lib/private
+sudo install -d -m 0700 $new && sudo cp -a /var/lib/private/dnsnft $new/
+```
+
 ## Sharing addresses between routers
 
 A daemon only sees the replies that pass through its own router. When a lookup
@@ -220,15 +257,32 @@ How it behaves:
 - What was received is not announced again.
 - A starting daemon asks for everything the others know. Each daemon also repeats
   what it saw itself once a minute, which makes up for lost messages.
+- After three minutes without any message the daemon joins the multicast group
+  again and asks for everything. Switches with IGMP snooping stop forwarding a
+  group after a few minutes if nothing on the network sends IGMP queries. Better
+  enable a querier there, or use `-P`: between two joins messages still get lost.
 - Messages are signed with HMAC-SHA256 but not encrypted: the names can be read
   on that network. Messages more than 30 seconds old are refused, so the clocks
   have to be in sync.
 - Anyone with the key can open the firewall for any address under a listed name.
   Use a separate key for every group of routers.
 
-At startup it logs `sharing addresses on UDP port 3790 with ...`. With `-v`,
-received addresses are logged as `... shared by 192.0.2.1`. Messages with a wrong
-key or time are logged without `-v`, at most once a minute.
+At startup it logs `sharing addresses on UDP port 3790 with ...`, and later
+`sharing: first message from 192.0.2.1` once for every instance it hears.
+Messages with a wrong key or time are logged at most once a minute. `-v` shows
+the traffic:
+
+```
+sharing: sent "add" with 2 addresses (201 bytes) to 239.1.2.3 on eth1
+sharing: received "add" with 1 addresses (172 bytes) from 192.0.2.1
+www.example.com -> 93.184.216.34 (set allow4, 48h5m0s) shared by 192.0.2.1: new
+```
+
+A received address is `new`, `extended` (it now stays longer), `already known`
+(nothing to do, normal for the repeats) or `was missing from the set, put back`.
+If one router logs `sent` and another never logs `received`, the message did not
+reach that daemon. `tcpdump` can still show it there: it sees packets before the
+firewall, the unit's `IPAddressAllow=` and the socket do.
 
 ## Checking it works
 

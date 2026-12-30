@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -53,6 +54,11 @@ type daemon struct {
 	domains   domainList
 	assembler *reassembly.Assembler
 	share     *sharing // nil unless peers are configured
+	state     *state   // nil unless a state file is configured
+
+	// known is only kept up with peers or a state file
+	known  map[elemKey]*known
+	warned map[string]time.Time
 
 	dial   func() (setConn, error)
 	now    func() time.Time
@@ -73,6 +79,8 @@ func newDaemon(cfg config, table *nftables.Table) *daemon {
 		verdict: func(uint32, int) error { return nil },
 		stopped: func() bool { return false },
 		fatal:   make(chan error, 1),
+		known:   map[elemKey]*known{},
+		warned:  map[string]time.Time{},
 	}
 	d.assembler = reassembly.NewAssembler(reassembly.NewStreamPool(d))
 	d.assembler.MaxBufferedPagesPerConnection = 128
@@ -87,6 +95,19 @@ func (d *daemon) vlog(format string, args ...any) {
 		d.logger.Printf(format, args...)
 	}
 }
+
+// warn logs at most one message of a kind per minute, for what can happen often.
+func (d *daemon) warn(kind, format string, args ...any) {
+	now := d.now()
+	if t, ok := d.warned[kind]; ok && now.Sub(t) < time.Minute {
+		return
+	}
+	d.warned[kind] = now
+	d.logf(format, args...)
+}
+
+// tracking tells whether anything needs to know what is in the sets.
+func (d *daemon) tracking() bool { return d.share != nil || d.state != nil }
 
 func (d *daemon) onPacket(a nfqueue.Attribute) int {
 	if a.PacketID == nil {
@@ -195,7 +216,7 @@ func (d *daemon) handleDNS(msg []byte) {
 		return
 	}
 	sets, elems := []*nftables.Set{dom.set4, dom.set6}, [][]nftables.SetElement{add4, add6}
-	if d.update(qname, sets, elems) && d.share != nil {
+	if d.update(qname, sets, elems) && d.tracking() {
 		d.announce(qname, sets, elems)
 	}
 }
@@ -272,6 +293,7 @@ func (d *daemon) flush() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := d.now()
+	d.forget()
 
 	d.assembler.FlushWithOptions(reassembly.FlushOptions{T: now.Add(-30 * time.Second), TC: now.Add(-5 * time.Minute)})
 }
@@ -285,7 +307,7 @@ func (d *daemon) reload() {
 		return
 	}
 	d.domains = domains
-	if d.share != nil {
+	if d.tracking() {
 		d.seed()
 	}
 	d.logf("loaded %d domains", domains.len())
@@ -317,6 +339,32 @@ func (d *daemon) queueElems(set *nftables.Set, elems []nftables.SetElement, repl
 	}
 
 	return d.nft.SetAddElements(set, elems)
+}
+
+// A netlink message with all elements of a big set would not fit the socket.
+const maxBatch = 500
+
+// writeSets adds elements to several sets, in as few batches as possible.
+func (d *daemon) writeSets(sets map[*nftables.Set][]nftables.SetElement, replace bool) error {
+	queued := 0
+	for set, elems := range sets {
+		for part := range slices.Chunk(elems, maxBatch) {
+			if queued > 0 && queued+len(part) > maxBatch {
+				if err := d.nft.Flush(); err != nil {
+					return err
+				}
+				queued = 0
+			}
+			if err := d.queueElems(set, part, replace); err != nil {
+				return err
+			}
+			queued += len(part)
+		}
+	}
+	if queued == 0 {
+		return nil
+	}
+	return d.nft.Flush()
 }
 
 // update reports whether the sets were changed.
